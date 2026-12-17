@@ -8,6 +8,26 @@ private struct TickerCache: Codable {
     let tickers: [String: Ticker]
 }
 
+enum AddCoinError: LocalizedError {
+    case invalidSymbol
+    case alreadyExists(instId: String)
+    case instrumentNotFound(baseSymbol: String, quoteCoin: String)
+    case networkError
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidSymbol:
+            return "请输入有效的币种或股票代码"
+        case let .alreadyExists(instId):
+            return "\(instId) 已存在"
+        case let .instrumentNotFound(baseSymbol, quoteCoin):
+            return "OKX 没有可订阅的 \(baseSymbol)-\(quoteCoin) 或对应股票交易对"
+        case .networkError:
+            return "无法连接 OKX 校验交易对，请检查网络后重试"
+        }
+    }
+}
+
 @MainActor
 final class PriceStore: ObservableObject {
     @Published var tickers: [String: Ticker] = [:]
@@ -27,6 +47,7 @@ final class PriceStore: ObservableObject {
 
     private var pendingTickers: [String: Ticker] = [:]
     private var flushWorkItem: DispatchWorkItem?
+    private var subscribedInstIds: Set<String> = []
 
     /// K 线缓存有效期（秒），面板打开后 60 秒内不重复拉取
     private var lastCandlesFetch: Date = .distantPast
@@ -67,6 +88,7 @@ final class PriceStore: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 MenuBarLabelRenderer.invalidateCache()
+                self?.objectWillChange.send()
                 self?.onSubscriptionsChanged()
             }
             .store(in: &cancellables)
@@ -97,6 +119,9 @@ final class PriceStore: ObservableObject {
 
     private func connect() {
         let instIds = settings.enabledCoins.map(\.instId)
+        let instIdSet = Set(instIds)
+        guard instIdSet != subscribedInstIds else { return }
+        subscribedInstIds = instIdSet
         guard !instIds.isEmpty else { return }
         webSocket.connect(instIds: instIds)
         warmUpTickers(instIds: instIds)
@@ -120,12 +145,41 @@ final class PriceStore: ObservableObject {
     }
 
     private func onSubscriptionsChanged() {
+        let instIds = settings.enabledCoins.map(\.instId)
+        // 仅调整顺序或显示设置时复用已有行情，避免状态栏闪烁和重复订阅
+        if Set(instIds) == subscribedInstIds {
+            currentIndex = 0
+            pageIndex = 0
+            return
+        }
         pageIndex = 0
         currentIndex = 0
         tickers = [:]
         candles = [:]
         lastCandlesFetch = .distantPast
         connect()
+    }
+
+    // MARK: - 币种管理
+
+    /// 校验并添加自定义币种；股票代码由行情服务自动解析为 OKX 的 X 前缀交易对
+    func addCoin(baseSymbol: String, quoteCoin: String) async throws {
+        let base = baseSymbol.trimmingCharacters(in: .whitespaces).uppercased()
+        let quote = quoteCoin.trimmingCharacters(in: .whitespaces).uppercased()
+        guard !base.isEmpty, base.allSatisfy({ $0.isLetter || $0.isNumber }) else {
+            throw AddCoinError.invalidSymbol
+        }
+
+        switch await marketService.resolveCoin(baseSymbol: base, quoteCoin: quote) {
+        case let .success(coin):
+            guard settings.addCoin(coin) else {
+                throw AddCoinError.alreadyExists(instId: coin.instId)
+            }
+        case .notFound:
+            throw AddCoinError.instrumentNotFound(baseSymbol: base, quoteCoin: quote)
+        case .networkError:
+            throw AddCoinError.networkError
+        }
     }
 
     // MARK: - 预警管理（UI 通过此处操作以同步清理引擎运行态）
@@ -239,8 +293,17 @@ final class PriceStore: ObservableObject {
             }
         }
 
-        candles = result
-        // 全部失败时不更新缓存时间，下次打开面板可立即重试
+        // 面板消失导致任务取消时，不用过期结果覆盖当前数据
+        guard !Task.isCancelled else { return }
+
+        // 单个币种请求失败时保留旧数据，避免整列趋势图因短暂网络波动消失
+        var merged = candles
+        for (instId, values) in result where !values.isEmpty {
+            merged[instId] = values
+        }
+        candles = merged
+
+        // 全部失败时不更新缓存时间，下一轮检查可立即重试
         if result.values.contains(where: { !$0.isEmpty }) {
             lastCandlesFetch = Date()
         }

@@ -61,13 +61,19 @@ struct MenuBarPanel: View {
         .onReceive(priceStore.settings.objectWillChange) { _ in
             DispatchQueue.main.async {
                 coinSymbols = buildCoinSymbols()
+                // 设置变化可能重置 K 线缓存，立即补拉，无需等待下一轮定时检查
+                Task { await priceStore.refreshCandles() }
             }
         }
         .onAppear {
             coinSymbols = buildCoinSymbols()
         }
         .task {
-            await priceStore.refreshCandles()
+            // 面板存续期间持续检查；PriceStore 内部将实际请求频率限制为 60 秒一次
+            while !Task.isCancelled {
+                await priceStore.refreshCandles()
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+            }
         }
     }
 

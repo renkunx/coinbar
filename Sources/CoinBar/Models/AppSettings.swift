@@ -57,14 +57,11 @@ final class AppSettings: ObservableObject {
         }
     }
 
-    /// 引导式添加自定义币种：基础币符号 + 计价币（USDT/USDC）
+    /// 添加经 OKX 校验后的币种；instId 保存真实交易对，symbol 保存展示代码
     @discardableResult
-    func addCoin(baseSymbol: String, quoteCoin: String) -> Bool {
-        let base = baseSymbol.trimmingCharacters(in: .whitespaces).uppercased()
-        guard !base.isEmpty, base.allSatisfy({ $0.isLetter || $0.isNumber }) else { return false }
-        let instId = "\(base)-\(quoteCoin)"
-        guard !allCoins.contains(where: { $0.instId == instId }) else { return false }
-        allCoins.append(Coin(instId: instId, symbol: base))
+    func addCoin(_ coin: Coin) -> Bool {
+        guard !allCoins.contains(where: { $0.instId == coin.instId }) else { return false }
+        allCoins.append(coin)
         return true
     }
 
@@ -108,8 +105,12 @@ final class AppSettings: ObservableObject {
         set { displayModeRaw = newValue.rawValue }
     }
 
+    /// 按用户保存的启用顺序返回币种，状态栏与行情面板共用此顺序
     var enabledCoins: [Coin] {
-        allCoins.filter { enabledInstIds.contains($0.instId) }
+        let coins = allCoins
+        return enabledInstIds.compactMap { instId in
+            coins.first(where: { $0.instId == instId })
+        }
     }
 
     var priceColorMode: PriceColorMode {
